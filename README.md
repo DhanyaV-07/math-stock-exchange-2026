@@ -1,36 +1,48 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Mathematical Stock Exchange 2026
 
-## Getting Started
+A real-time, multi-team live auditorium event platform built with **Next.js (App Router)**, **Supabase (Auth, PostgreSQL, Realtime, RPCs)**, **Framer Motion**, and **mathjs**.
 
-First, run the development server:
+## Routes & Roles
+
+| Route | Role | Purpose |
+| :--- | :--- | :--- |
+| `/` | Public | Landing page |
+| `/login` | Host | Supabase email/password sign-in |
+| `/host` | Host | Live pacing desk, team & PIN manager, question editor, score ledger, CSV exports |
+| `/participant` | Teams | Mobile-first trading terminal (PIN login, live clues, `BOOM`/`CRASH`/`STALE` ticket, reveal breakdown) |
+| `/presentation` | Projector | Full-screen auditorium view with QR join code, animated `mathjs` curve reveal, and closing podium |
+
+## Event Pacing Rules
+
+1. **Clues 1–3:** Released sequentially by the host; timer remains stopped and trading stays in standby.
+2. **Clue 4:** Automatically unlocks submissions and starts the authoritative server-synced countdown timer.
+3. **Clues 5+ (optional):** Released while the countdown continues uninterrupted.
+4. **Close & Reveal:** Rounds auto-close via `close_question_if_expired` when the server deadline expires (or manually via **End Question**). **Reveal Answer** runs `reveal_and_score_question` idempotently inside PostgreSQL.
+5. **Scoring:** Direction payoff (`shares × |Pₜ − P₀|`), fixed `STALE` override (`+250` / `-100`), accuracy tiers, and non-submission penalty (`-100`). Balances may go negative; teams at `≤ 0` can still submit `0` shares to earn accuracy bonuses and recover.
+
+## Environment Variables
+
+Copy `.env.local` values into your hosting provider (never commit `.env.local`):
+
+- `NEXT_PUBLIC_SUPABASE_URL`
+- `NEXT_PUBLIC_SUPABASE_ANON_KEY`
+- `SUPABASE_SERVICE_ROLE_KEY` *(server-only)*
+- `NEXT_PUBLIC_APP_URL` *(set to your deployed Vercel URL so the `/presentation` QR code points to the live app)*
+- Plus any host-auth / team-session signing secret present in your `.env.local`
+
+## Database Setup & Migrations
+
+Run the initial schema, `supabase/seed.sql`, and migrations in order inside the Supabase SQL Editor:
+
+1. `supabase/migrations/20261219_002_clue4_timer.sql`
+2. `supabase/migrations/20261219_003_scoring_hardening.sql`
+3. `supabase/migrations/20261219_004_realtime_sync_autoclose.sql`
+
+## Verification Commands
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
-```
-
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
-
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
-
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
-
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+npx tsc --noEmit          # Type-check
+npm test                  # 26 Vitest unit, concurrency & 3-round lifecycle tests
+npm run test:sim          # Live Supabase 20-team concurrency & idempotency simulation
+npm run test:audit        # Static security scan, RLS/RPC audit & 3-round live check
+npm run build             # Production Next.js build

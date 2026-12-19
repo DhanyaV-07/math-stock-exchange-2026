@@ -1,26 +1,35 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
-
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+  --bg-navy: #090d1f;
+  --bg-panel: #111834;
+  --bg-elevated: #182144;
+  --border-subtle: rgba(148, 163, 184, 0.18);
+  --accent-gold: #f5c542;
+  --accent-cyan: #38bdf8;
+  --market-boom: #10b981;
+  --market-crash: #ef4444;
+  --market-stale: #94a3b8;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background-color: var(--bg-navy);
+  background-image:
+    radial-gradient(circle at 15% 0%, rgba(56, 189, 248, 0.08), transparent 40%),
+    radial-gradient(circle at 85% 10%, rgba(245, 197, 66, 0.07), transparent 35%);
+  color: #f8fafc;
+  min-height: 100vh;
+}
+
+.market-card {
+  background-color: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: 1rem;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+}
+
+.market-card-elevated {
+  background-color: var(--bg-elevated);
+  border: 1px solid rgba(245, 197, 66, 0.25);
+  border-radius: 1rem;
 }
