@@ -186,8 +186,8 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
     return activeQuestion?.clues?.filter((c) => c.is_released).length ?? 0;
   }, [activeQuestion]);
 
-  async function runControl(action: string, questionId?: string) {
-    if (!data) return;
+  async function runControl(action: string, questionId?: string): Promise<boolean> {
+    if (!data) return false;
     setBusyAction(action);
     setBanner(null);
     try {
@@ -203,10 +203,15 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
       const json = await res.json();
       if (!res.ok) {
         setBanner({ type: 'err', text: json.error || 'Action failed.' });
+        return false;
       } else {
         setBanner({ type: 'ok', text: `Action completed: ${action.replaceAll('_', ' ')}` });
         await fetchState();
+        return true;
       }
+    } catch {
+      setBanner({ type: 'err', text: 'Network error while reaching /api/host/control.' });
+      return false;
     } finally {
       setBusyAction(null);
     }
@@ -545,6 +550,41 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
             className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-700 px-3 py-2 text-xs font-semibold text-slate-300 hover:bg-slate-800"
           >
             <RefreshCw className="h-3.5 w-3.5" /> Sync Now
+          </button>
+          <button
+            disabled={busyAction !== null}
+            onClick={async () => {
+              if (
+                window.confirm(
+                  'Reset to Q1 (Lobby)? Clears all scores/submissions and logs out active phones, while keeping registered teams & PINs.'
+                )
+              ) {
+                const ok = await runControl('RESET_KEEP_TEAMS');
+                if (ok) setActiveTab('control');
+              }
+            }}
+            className="flex w-full items-center justify-center gap-2 rounded-xl border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-xs font-bold text-amber-300 hover:bg-amber-400/20 disabled:opacity-40"
+          >
+            <RotateCcw className="h-3.5 w-3.5" /> Reset to Q1 (Keep Teams)
+          </button>
+          <button
+            disabled={busyAction !== null}
+            onClick={async () => {
+              if (
+                window.confirm(
+                  'FRESH START: Reset to Q1 (Lobby) AND delete all teams, PINs, scores, and submissions?'
+                )
+              ) {
+                const ok = await runControl('RESET_CLEAR_TEAMS');
+                if (ok) {
+                  setGeneratedPins([]);
+                  setActiveTab('control');
+                }
+              }
+            }}
+            className="flex w-full items-center justify-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-bold text-rose-300 hover:bg-rose-500/20 disabled:opacity-40"
+          >
+            <Trash2 className="h-3.5 w-3.5" /> Fresh Start (Clear Teams)
           </button>
         </div>
       </aside>

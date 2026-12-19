@@ -18,6 +18,8 @@ const controlSchema = z.object({
     'REVEAL_ANSWER',
     'NEXT_QUESTION',
     'FINAL_LEADERBOARD',
+    'RESET_KEEP_TEAMS',
+    'RESET_CLEAR_TEAMS',
   ]),
 });
 
@@ -44,6 +46,27 @@ export async function POST(request: Request) {
   if (!gs) {
     return NextResponse.json({ error: 'Game state not found.' }, { status: 404 });
   }
+
+  // Handle full session resets before timer reconciliation so any phase resets cleanly
+  if (action === 'RESET_KEEP_TEAMS' || action === 'RESET_CLEAR_TEAMS') {
+    const { data: resetResult, error: resetErr } = await admin.rpc(
+      'reset_game_session',
+      {
+        p_session_id: sessionId,
+        p_clear_teams: action === 'RESET_CLEAR_TEAMS',
+      }
+    );
+
+    if (resetErr || !resetResult?.ok) {
+      return NextResponse.json(
+        { error: resetErr?.message || 'Failed to reset game session.' },
+        { status: 500 }
+      );
+    }
+
+    return NextResponse.json({ ok: true, result: resetResult });
+  }
+
   // Reconcile expired timer before validating control transitions
   if (
     gs.current_phase === 'clue4_released' &&
@@ -62,6 +85,7 @@ export async function POST(request: Request) {
       Object.assign(gs, refreshed);
     }
   }
+
   const now = new Date();
 
   if (action === 'PUSH_QUESTION') {
@@ -109,6 +133,7 @@ export async function POST(request: Request) {
         remaining_seconds: q.timer_duration,
         timer_enabled: q.timer_enabled,
         is_paused: false,
+        locked_submissions_count: 0,
         updated_at: now.toISOString(),
       })
       .eq('session_id', sessionId);
@@ -400,6 +425,7 @@ export async function POST(request: Request) {
         timer_deadline: null,
         remaining_seconds: null,
         is_paused: false,
+        locked_submissions_count: 0,
         updated_at: now.toISOString(),
       })
       .eq('session_id', sessionId);
