@@ -1,12 +1,14 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
+import { createBrowserClient } from '@supabase/ssr';
 import {
   CheckCircle2,
   Clock,
   ExternalLink,
   ListChecks,
+  LogOut,
   Pause,
   Play,
   Plus,
@@ -91,25 +93,109 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
     clue6: '',
   });
 
+  const inFlightRef = useRef(false);
+  const pendingSyncRef = useRef(false);
+
   const fetchState = useCallback(async () => {
+    if (inFlightRef.current) {
+      pendingSyncRef.current = true;
+      return;
+    }
+
+    inFlightRef.current = true;
     try {
-      const res = await fetch('/api/host/state', { cache: 'no-store' });
-      if (!res.ok) {
-        const err = await res.json();
-        setBanner({ type: 'err', text: err.error || 'Failed to load host state.' });
-        return;
-      }
-      const payload: HostStateResponse = await res.json();
-      setData(payload);
-      setClockOffsetMs(new Date(payload.serverTime).getTime() - Date.now());
-      setStartingBalanceInput(String(payload.session.starting_balance));
-      setCurrencyInput(payload.session.currency_symbol);
-    } catch {
-      setBanner({ type: 'err', text: 'Network error while reaching /api/host/state.' });
+      do {
+        pendingSyncRef.current = false;
+        try {
+          const res = await fetch('/api/host/state', { cache: 'no-store' });
+          const raw = await res.text();
+          let json: Record<string, unknown> | null = null;
+          if (raw) {
+            try {
+              const parsed = JSON.parse(raw);
+              json =
+                parsed && typeof parsed === 'object'
+                  ? (parsed as Record<string, unknown>)
+                  : null;
+            } catch {
+              json = null;
+            }
+          }
+
+          if (!res.ok) {
+            if (res.status === 401) {
+              setBanner({
+                type: 'err',
+                text: 'Host session expired (401). Please sign in again at /login.',
+              });
+              continue;
+            }
+            const msg =
+              typeof json?.error === 'string'
+                ? json.error
+                : `Failed to load host state (HTTP ${res.status}).`;
+            setBanner({ type: 'err', text: msg });
+            continue;
+          }
+
+          const payload = json as unknown as HostStateResponse | null;
+          if (!payload?.session || !payload?.gameState) {
+            setBanner({
+              type: 'err',
+              text: 'Invalid response received from /api/host/state.',
+            });
+            continue;
+          }
+
+          setData(payload);
+          setClockOffsetMs(new Date(payload.serverTime).getTime() - Date.now());
+          setStartingBalanceInput(String(payload.session.starting_balance));
+          setCurrencyInput(payload.session.currency_symbol);
+
+          // Clear stale /api/host/state errors once a sync succeeds
+          setBanner((prev) =>
+            prev &&
+            prev.type === 'err' &&
+            (prev.text.includes('/api/host/state') ||
+              prev.text.startsWith('Failed to load host state'))
+              ? null
+              : prev
+          );
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : 'Unknown error';
+          setBanner({
+            type: 'err',
+            text: `Network error while reaching /api/host/state: ${detail}`,
+          });
+        } finally {
+          setLoading(false);
+        }
+      } while (pendingSyncRef.current);
     } finally {
-      setLoading(false);
+      inFlightRef.current = false;
     }
   }, []);
+
+  async function handleSignOut() {
+    setBusyAction('SIGN_OUT');
+    try {
+      const supabase = createBrowserClient(
+        process.env.NEXT_PUBLIC_SUPABASE_URL!,
+        process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
+      );
+      const { error } = await supabase.auth.signOut();
+      if (error) {
+        setBanner({ type: 'err', text: `Sign out failed: ${error.message}` });
+        setBusyAction(null);
+        return;
+      }
+      window.location.href = '/login';
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : 'Unknown error';
+      setBanner({ type: 'err', text: `Sign out failed: ${detail}` });
+      setBusyAction(null);
+    }
+  }
 
   useEffect(() => {
     fetchState();
@@ -586,6 +672,13 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
           >
             <Trash2 className="h-3.5 w-3.5" /> Fresh Start (Clear Teams)
           </button>
+          <button
+            disabled={busyAction !== null}
+            onClick={handleSignOut}
+            className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-700 px-3 py-2 text-xs font-semibold text-slate-300 hover:bg-slate-800 disabled:opacity-40"
+          >
+            <LogOut className="h-3.5 w-3.5" /> Sign Out
+          </button>
         </div>
       </aside>
 
@@ -629,7 +722,48 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
                   </span>
                 </div>
               </div>
-
+              {((phase === 'revealed' && !nextDraftQuestion) ||
+                phase === 'final_leaderboard') && (
+                <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/40 bg-amber-400/10 p-4">
+                  <div>
+                    <p className="font-mono text-xs font-bold uppercase text-amber-300">
+                      All {questions.length} Questions Complete
+                    </p>
+                    <p className="text-xs text-slate-300">
+                      Export the ledger CSV first if you want a record, then reset to Q1 to start a new game.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      disabled={busyAction !== null}
+                      onClick={async () => {
+                        if (window.confirm('Reset to Q1 (Keep Teams & PINs)?')) {
+                          await runControl('RESET_KEEP_TEAMS');
+                        }
+                      }}
+                      className="rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-40"
+                    >
+                      New Game (Keep Teams)
+                    </button>
+                    <button
+                      disabled={busyAction !== null}
+                      onClick={async () => {
+                        if (
+                          window.confirm(
+                            'FRESH START: Reset to Q1 AND delete all teams, PINs, scores, and submissions?'
+                          )
+                        ) {
+                          const ok = await runControl('RESET_CLEAR_TEAMS');
+                          if (ok) setGeneratedPins([]);
+                        }
+                      }}
+                      className="rounded-lg border border-rose-400/50 bg-rose-500/15 px-3 py-1.5 text-xs font-bold text-rose-300 hover:bg-rose-500/25 disabled:opacity-40"
+                    >
+                      Fresh Start (Clear Teams)
+                    </button>
+                  </div>
+                </div>
+              )}
               {/* SEQUENTIAL PACING BUTTONS */}
               <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-4">
                 <button
