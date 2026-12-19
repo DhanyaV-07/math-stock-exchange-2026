@@ -259,7 +259,12 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
   }, [data]);
 
   const nextDraftQuestion = useMemo(() => {
-    return data?.questions.find((q) => q.status === 'draft') ?? null;
+    if (!data) return null;
+    return (
+      [...data.questions]
+        .filter((q) => q.status === 'draft')
+        .sort((a, b) => a.question_number - b.question_number)[0] ?? null
+    );
   }, [data]);
 
   const nextExtraClue = useMemo(() => {
@@ -564,7 +569,7 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
           <div className="flex items-center gap-2 text-amber-400">
             <ShieldCheck className="h-6 w-6" />
             <span className="font-mono text-xs font-bold uppercase tracking-wider">
-              Host Desk
+              Host Desk • v2
             </span>
           </div>
           <h1 className="mt-1 text-lg font-extrabold text-white leading-tight">
