@@ -204,7 +204,7 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
   // Realtime subscription for host live monitor
   const syncStatus = useAuthoritativeSync({
     channelName: 'host-live-sync',
-    tables: ['game_state', 'submissions', 'teams', 'questions', 'clues'],
+    tables: ['game_state', 'submissions', 'teams', 'questions', 'clues', 'game_sessions'],
     onSync: fetchState,
     enabled: true,
   });
@@ -291,17 +291,36 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
           action,
         }),
       });
-      const json = await res.json();
-      if (!res.ok) {
-        setBanner({ type: 'err', text: json.error || 'Action failed.' });
-        return false;
-      } else {
-        setBanner({ type: 'ok', text: `Action completed: ${action.replaceAll('_', ' ')}` });
-        await fetchState();
-        return true;
+      const raw = await res.text();
+      let json: Record<string, unknown> | null = null;
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          json =
+            parsed && typeof parsed === 'object'
+              ? (parsed as Record<string, unknown>)
+              : null;
+        } catch {
+          json = null;
+        }
       }
-    } catch {
-      setBanner({ type: 'err', text: 'Network error while reaching /api/host/control.' });
+      if (!res.ok) {
+        const msg =
+          typeof json?.error === 'string'
+            ? json.error
+            : `Action failed (HTTP ${res.status}).`;
+        setBanner({ type: 'err', text: msg });
+        return false;
+      }
+      setBanner({ type: 'ok', text: `Action completed: ${action.replaceAll('_', ' ')}` });
+      await fetchState();
+      return true;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : 'Unknown error';
+      setBanner({
+        type: 'err',
+        text: `Network error while reaching /api/host/control: ${detail}`,
+      });
       return false;
     } finally {
       setBusyAction(null);
@@ -569,7 +588,7 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
           <div className="flex items-center gap-2 text-amber-400">
             <ShieldCheck className="h-6 w-6" />
             <span className="font-mono text-xs font-bold uppercase tracking-wider">
-              Host Desk • v2
+              Host Desk • v3
             </span>
           </div>
           <h1 className="mt-1 text-lg font-extrabold text-white leading-tight">
@@ -889,6 +908,22 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
                   className="flex items-center justify-center gap-2 rounded-xl border border-amber-400/50 bg-amber-400/10 px-4 py-3 text-sm font-bold text-amber-300 hover:bg-amber-400/20 disabled:opacity-40"
                 >
                   <Trophy className="h-4 w-4" /> FINAL BOARD
+                </button>
+
+                <button
+                  disabled={busyAction !== null}
+                  onClick={async () => {
+                    if (
+                      window.confirm(
+                        'Go back to Q1 (Lobby)? Clears all scores/submissions and logs out active phones, while keeping registered teams & PINs. Export Ledger CSV first if you need records.'
+                      )
+                    ) {
+                      await runControl('RESET_KEEP_TEAMS');
+                    }
+                  }}
+                  className="flex items-center justify-center gap-2 rounded-xl border border-amber-400/50 bg-amber-400/15 px-4 py-3 text-sm font-bold text-amber-300 hover:bg-amber-400/25 disabled:opacity-40"
+                >
+                  <RotateCcw className="h-4 w-4" /> GO TO Q1
                 </button>
               </div>
             </div>
