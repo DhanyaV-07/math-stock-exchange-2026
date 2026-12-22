@@ -20,6 +20,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  TrendingDown,
   Trophy,
   Upload,
   Users,
@@ -29,7 +30,6 @@ import ConnectionBadge from '@/components/ui/ConnectionBadge';
 import ScoreLedgerPanel from '@/components/host/ScoreLedgerPanel';
 import { evaluateStockFunction } from '@/lib/validation/question';
 import {
-  LEVEL_DEFAULT_DURATIONS,
   type GameSession,
   type GameState,
   type HostQuestion,
@@ -40,13 +40,23 @@ import {
   type Team,
 } from '@/types/game';
 
+const FIXED_TIMER_SECONDS = 45;
+
+interface HostSession extends GameSession {
+  crash_triggered_at?: string | null;
+  crash_percentage?: number | null;
+  active_batch?: 'A' | 'B' | 'C' | string | null;
+}
+
 interface HostTeam extends Team {
   is_connected?: boolean;
+  tab_switch_count?: number;
+  tab_switch_penalty_total?: number;
 }
 
 interface HostStateResponse {
   serverTime: string;
-  session: GameSession;
+  session: HostSession;
   gameState: GameState;
   teams: HostTeam[];
   questions: HostQuestion[];
@@ -65,8 +75,8 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
 
   // Team bulk import state
   const [bulkText, setBulkText] = useState('');
-  const [startingBalanceInput, setStartingBalanceInput] = useState('500');
-  const [currencyInput, setCurrencyInput] = useState('₹');
+  const [startingBalanceInput, setStartingBalanceInput] = useState('1000');
+  const [currencyInput, setCurrencyInput] = useState('$');
   const [generatedPins, setGeneratedPins] = useState<{ team_name: string; pin: string }[]>([]);
 
   // Question editor state
@@ -78,13 +88,13 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
     storyline: '',
     description: '',
     opening_price: '10',
-    target_period: '8',
+    target_period: '7',
     time_unit: 'Quarter',
     actual_function: '2*t + 5',
-    actual_price: '21',
+    actual_price: '19',
     correct_classification: 'BOOM' as MarketPrediction,
     timer_enabled: true,
-    timer_duration: 45,
+    timer_duration: FIXED_TIMER_SECONDS,
     clue1: '',
     clue2: '',
     clue3: '',
@@ -209,18 +219,18 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
     enabled: true,
   });
 
-  // Authoritative countdown tick
+  // Authoritative countdown tick (handles Clue 4 released with timer paused/deferred for Clue 5)
   useEffect(() => {
     const gs = data?.gameState;
     if (!gs) return;
 
-    if (gs.current_phase !== 'clue4_released' || !gs.timer_enabled) {
-      setLiveCountdown(gs.remaining_seconds);
-      return;
-    }
-
-    if (gs.is_paused) {
-      setLiveCountdown(gs.remaining_seconds);
+    if (
+      gs.current_phase !== 'clue4_released' ||
+      !gs.timer_enabled ||
+      gs.is_paused ||
+      !gs.timer_deadline
+    ) {
+      setLiveCountdown(gs.remaining_seconds ?? FIXED_TIMER_SECONDS);
       return;
     }
 
@@ -236,12 +246,13 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
     return () => clearInterval(id);
   }, [data?.gameState, clockOffsetMs]);
 
-  // Ping backend automatically when countdown hits 0 to seal the round in PostgreSQL
+  // Ping backend automatically when a running countdown hits 0 to seal the round in PostgreSQL
   useEffect(() => {
     const gs = data?.gameState;
     if (
       gs?.current_phase !== 'clue4_released' ||
       !gs.timer_enabled ||
+      !gs.timer_deadline ||
       gs.is_paused ||
       liveCountdown !== 0
     ) {
@@ -277,7 +288,11 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
     return activeQuestion?.clues?.filter((c) => c.is_released).length ?? 0;
   }, [activeQuestion]);
 
-  async function runControl(action: string, questionId?: string): Promise<boolean> {
+  async function runControl(
+    action: string,
+    questionId?: string,
+    extra?: { startTimer?: boolean; batchCode?: 'A' | 'B' | 'C' }
+  ): Promise<boolean> {
     if (!data) return false;
     setBusyAction(action);
     setBanner(null);
@@ -289,6 +304,7 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
           sessionId: data.session.id,
           questionId,
           action,
+          ...(extra ?? {}),
         }),
       });
       const raw = await res.text();
@@ -312,7 +328,27 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
         setBanner({ type: 'err', text: msg });
         return false;
       }
-      setBanner({ type: 'ok', text: `Action completed: ${action.replaceAll('_', ' ')}` });
+
+      let okMsg = `Action completed: ${action.replaceAll('_', ' ')}`;
+      if (action === 'TRIGGER_CRASH') {
+        const pct = json?.crash_percentage ?? 10;
+        const count = json?.affected_teams ?? 0;
+        okMsg = `Market crash triggered! -${pct}% applied to ${count} team(s).`;
+      } else if (action === 'LOAD_BATCH') {
+        okMsg = `Loaded Batch ${json?.batch ?? extra?.batchCode} (${json?.questions_loaded ?? 10} questions, 45s timer, 1,000 base capital).`;
+      } else if (action === 'RELEASE_CLUE_4') {
+        okMsg =
+          json?.timerStarted === false
+            ? 'Clue 4 released (waiting for Clue 5 to start 45s timer).'
+            : 'Clue 4 released — 45s timer started!';
+      } else if (action === 'RELEASE_NEXT_CLUE') {
+        const n = json?.releasedClueNumber ?? '';
+        okMsg = json?.timerStarted
+          ? `Clue ${n} released — 45s timer started!`
+          : `Clue ${n} released (timer keeps running).`;
+      }
+
+      setBanner({ type: 'ok', text: okMsg });
       await fetchState();
       return true;
     } catch (err) {
@@ -467,7 +503,7 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
       actual_price: Number(qForm.actual_price),
       correct_classification: qForm.correct_classification,
       timer_enabled: qForm.timer_enabled,
-      timer_duration: Number(qForm.timer_duration),
+      timer_duration: FIXED_TIMER_SECONDS,
       clues,
     };
 
@@ -489,13 +525,13 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
         storyline: '',
         description: '',
         opening_price: '10',
-        target_period: '8',
+        target_period: '7',
         time_unit: 'Quarter',
         actual_function: '2*t + 5',
-        actual_price: '21',
+        actual_price: '19',
         correct_classification: 'BOOM',
         timer_enabled: true,
-        timer_duration: 45,
+        timer_duration: FIXED_TIMER_SECONDS,
         clue1: '',
         clue2: '',
         clue3: '',
@@ -566,6 +602,12 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
   const { session, gameState, teams, questions, submissions, transactions } = data;
   const currency = session.currency_symbol;
   const phase = gameState.current_phase;
+  const crashTriggered = Boolean(session.crash_triggered_at);
+  const crashPercent = session.crash_percentage ?? 10;
+  const activeBatch = session.active_batch ?? 'A';
+  const hasClue5OrMore = Boolean(activeQuestion?.clues?.some((c) => c.clue_number >= 5));
+  const timerNotStartedYet = !gameState.timer_start_at && !gameState.timer_deadline;
+  const q5Revealed = questions.some((q) => q.question_number === 5 && q.status === 'revealed');
 
   // Map latest transaction per team for bottom leaderboard deltas
   const latestTxByTeam = new Map<string, ScoreTransaction>();
@@ -588,15 +630,18 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
           <div className="flex items-center gap-2 text-amber-400">
             <ShieldCheck className="h-6 w-6" />
             <span className="font-mono text-xs font-bold uppercase tracking-wider">
-              Host Desk • v3
+              Host Desk • v4
             </span>
           </div>
           <h1 className="mt-1 text-lg font-extrabold text-white leading-tight">
             MATH STOCK EXCHANGE
           </h1>
           <p className="mt-1 truncate text-xs text-slate-400">{hostEmail}</p>
-          <div className="mt-2">
+          <div className="mt-2 flex flex-wrap items-center gap-2">
             <ConnectionBadge status={syncStatus} />
+            <span className="rounded-full border border-sky-400/40 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-sky-300">
+              Batch {activeBatch}
+            </span>
           </div>
 
           <nav className="mt-6 space-y-1.5">
@@ -666,7 +711,7 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
             onClick={async () => {
               if (
                 window.confirm(
-                  'Reset to Q1 (Lobby)? Clears all scores/submissions and logs out active phones, while keeping registered teams & PINs.'
+                  'Reset to Q1 (Lobby)? Clears all scores/submissions, tab switches, and crash state, and logs out active phones, while keeping registered teams & PINs.'
                 )
               ) {
                 const ok = await runControl('RESET_KEEP_TEAMS');
@@ -682,7 +727,7 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
             onClick={async () => {
               if (
                 window.confirm(
-                  'FRESH START: Reset to Q1 (Lobby) AND delete all teams, PINs, scores, and submissions?'
+                  'FRESH START: Reset to Q1 (Lobby) AND delete all teams, PINs, scores, tab switches, and submissions?'
                 )
               ) {
                 const ok = await runControl('RESET_CLEAR_TEAMS');
@@ -731,6 +776,7 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
                     {activeQuestion?.clues?.length
                       ? ` • Clues: ${releasedClueCount}/${activeQuestion.clues.length}`
                       : ''}
+                    {crashTriggered ? ` • Crash Applied (-${crashPercent}%)` : ''}
                   </span>
                   <h2 className="mt-1 text-2xl font-extrabold text-white">
                     {activeQuestion
@@ -741,11 +787,55 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
 
                 <div className="flex items-center gap-3 rounded-xl border border-amber-400/30 bg-slate-950/60 px-4 py-2.5">
                   <Clock className="h-5 w-5 text-amber-400" />
-                  <span className="font-mono text-2xl font-extrabold text-white">
-                    {liveCountdown !== null ? `${liveCountdown}s` : '--'}
-                  </span>
+                  <div className="flex flex-col items-end leading-none">
+                    <span className="font-mono text-2xl font-extrabold text-white">
+                      {phase === 'lobby'
+                        ? '--'
+                        : liveCountdown !== null
+                        ? `${liveCountdown}s`
+                        : `${FIXED_TIMER_SECONDS}s`}
+                    </span>
+                    {phase === 'clue4_released' &&
+                      timerNotStartedYet &&
+                      !gameState.is_paused && (
+                        <span className="mt-1 font-mono text-[9px] font-bold uppercase text-amber-300">
+                          Ready (Clue 5)
+                        </span>
+                      )}
+                  </div>
                 </div>
               </div>
+
+              {/* POST-Q5 MARKET CRASH CALLOUT */}
+              {q5Revealed && !crashTriggered && phase === 'revealed' && (
+                <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/60 bg-rose-600/15 p-4">
+                  <div>
+                    <p className="font-mono text-xs font-black uppercase text-rose-300">
+                      Post-Q5 Event Ready
+                    </p>
+                    <p className="text-xs text-slate-200">
+                      Q5 is revealed. Trigger the dramatic circuit-breaker crash now to deduct {crashPercent}% from every team before pushing Q6.
+                    </p>
+                  </div>
+                  <button
+                    disabled={busyAction !== null}
+                    onClick={() => {
+                      if (
+                        window.confirm(
+                          `Trigger DRAMATIC MARKET CRASH (-${crashPercent}% from everyone)? This can only run once per session.`
+                        )
+                      ) {
+                        void runControl('TRIGGER_CRASH');
+                      }
+                    }}
+                    className="flex items-center gap-2 rounded-lg bg-rose-600 px-4 py-2 text-xs font-black uppercase text-white hover:bg-rose-500 disabled:opacity-40"
+                  >
+                    <TrendingDown className="h-4 w-4" /> Trigger Q5 Crash (-{crashPercent}%)
+                  </button>
+                </div>
+              )}
+
+              {/* ALL QUESTIONS COMPLETE BANNER */}
               {((phase === 'revealed' && !nextDraftQuestion) ||
                 phase === 'final_leaderboard') && (
                 <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/40 bg-amber-400/10 p-4">
@@ -788,6 +878,7 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
                   </div>
                 </div>
               )}
+
               {/* SEQUENTIAL PACING BUTTONS */}
               <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-4">
                 <button
@@ -823,24 +914,42 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
 
                 <button
                   disabled={busyAction !== null || phase !== 'clue3_released'}
-                  onClick={() => runControl('RELEASE_CLUE_4')}
+                  onClick={() => runControl('RELEASE_CLUE_4', undefined, { startTimer: true })}
                   className="rounded-xl bg-emerald-500 px-4 py-3 text-sm font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-40"
                 >
-                  RELEASE CLUE 4 + TIMER
+                  RELEASE CLUE 4 + 45s
                 </button>
 
-                {activeQuestion?.clues?.some((c) => c.clue_number >= 5) && (
+                <button
+                  disabled={busyAction !== null || phase !== 'clue3_released' || !hasClue5OrMore}
+                  onClick={() => runControl('RELEASE_CLUE_4', undefined, { startTimer: false })}
+                  className="rounded-xl border border-teal-400/50 bg-teal-500/15 px-4 py-3 text-sm font-bold text-teal-200 hover:bg-teal-500/25 disabled:opacity-40"
+                >
+                  CLUE 4 (WAIT FOR Q5)
+                </button>
+
+                {hasClue5OrMore && (
                   <button
                     disabled={
                       busyAction !== null ||
                       phase !== 'clue4_released' ||
                       !nextExtraClue
                     }
-                    onClick={() => runControl('RELEASE_NEXT_CLUE')}
-                    className="rounded-xl bg-teal-400 px-4 py-3 text-sm font-bold text-slate-950 hover:bg-teal-300 disabled:opacity-40"
+                    onClick={() =>
+                      runControl('RELEASE_NEXT_CLUE', undefined, {
+                        startTimer: Boolean(nextExtraClue?.clue_number === 5 && timerNotStartedYet),
+                      })
+                    }
+                    className={`rounded-xl px-4 py-3 text-sm font-bold disabled:opacity-40 ${
+                      nextExtraClue?.clue_number === 5 && timerNotStartedYet
+                        ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                        : 'bg-teal-400 text-slate-950 hover:bg-teal-300'
+                    }`}
                   >
                     {nextExtraClue
-                      ? `RELEASE CLUE ${nextExtraClue.clue_number} (Timer Runs)`
+                      ? nextExtraClue.clue_number === 5 && timerNotStartedYet
+                        ? 'RELEASE CLUE 5 + 45s TIMER'
+                        : `RELEASE CLUE ${nextExtraClue.clue_number} (Timer Runs)`
                       : 'ALL CLUES RELEASED'}
                   </button>
                 )}
@@ -858,7 +967,8 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
                     disabled={
                       busyAction !== null ||
                       phase !== 'clue4_released' ||
-                      !gameState.timer_enabled
+                      !gameState.timer_enabled ||
+                      !gameState.timer_deadline
                     }
                     onClick={() => runControl('PAUSE_TIMER')}
                     className="flex items-center justify-center gap-2 rounded-xl border border-slate-600 bg-slate-800 px-4 py-3 text-sm font-bold text-white disabled:opacity-40"
@@ -915,7 +1025,7 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
                   onClick={async () => {
                     if (
                       window.confirm(
-                        'Go back to Q1 (Lobby)? Clears all scores/submissions and logs out active phones, while keeping registered teams & PINs. Export Ledger CSV first if you need records.'
+                        'Go back to Q1 (Lobby)? Clears all scores/submissions, tab switches, and crash state, and logs out active phones, while keeping registered teams & PINs. Export Ledger CSV first if you need records.'
                       )
                     ) {
                       await runControl('RESET_KEEP_TEAMS');
@@ -924,6 +1034,25 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
                   className="flex items-center justify-center gap-2 rounded-xl border border-amber-400/50 bg-amber-400/15 px-4 py-3 text-sm font-bold text-amber-300 hover:bg-amber-400/25 disabled:opacity-40"
                 >
                   <RotateCcw className="h-4 w-4" /> GO TO Q1
+                </button>
+
+                <button
+                  disabled={busyAction !== null || crashTriggered}
+                  onClick={() => {
+                    if (
+                      window.confirm(
+                        `Trigger DRAMATIC MARKET CRASH (-${crashPercent}% from everyone)? This can only run once per session.`
+                      )
+                    ) {
+                      void runControl('TRIGGER_CRASH');
+                    }
+                  }}
+                  className="flex items-center justify-center gap-2 rounded-xl border border-rose-400 bg-rose-600/20 px-4 py-3 text-sm font-black text-rose-300 hover:bg-rose-600/35 disabled:opacity-40"
+                >
+                  <TrendingDown className="h-4 w-4" />
+                  {crashTriggered
+                    ? `CRASH TRIGGERED (-${crashPercent}%)`
+                    : `TRIGGER Q5 CRASH (-${crashPercent}%)`}
                 </button>
               </div>
             </div>
@@ -943,12 +1072,15 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
                       <th className="py-2.5 pr-4">Submitted?</th>
                       <th className="py-2.5 pr-4">Prediction</th>
                       <th className="py-2.5 pr-4">Stock Value</th>
-                      <th className="py-2.5">Shares</th>
+                      <th className="py-2.5 pr-4">Shares</th>
+                      <th className="py-2.5">Switches / Penalty</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/60">
                     {teams.map((t) => {
                       const sub = subByTeam.get(t.id);
+                      const switches = Number(t.tab_switch_count ?? 0);
+                      const penalty = Number(t.tab_switch_penalty_total ?? 0);
                       return (
                         <tr key={t.id}>
                           <td className="py-2.5 pr-4 font-semibold text-white">{t.team_name}</td>
@@ -967,15 +1099,29 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
                           <td className="py-2.5 pr-4 font-mono text-slate-200">
                             {sub ? `${currency}${sub.predicted_price}` : '—'}
                           </td>
-                          <td className="py-2.5 font-mono text-slate-200">
+                          <td className="py-2.5 pr-4 font-mono text-slate-200">
                             {sub ? sub.shares : '—'}
+                          </td>
+                          <td className="py-2.5 font-mono text-xs">
+                            {switches === 0 ? (
+                              <span className="text-slate-500">0</span>
+                            ) : switches === 1 ? (
+                              <span className="rounded-full bg-amber-500/15 px-2 py-0.5 font-bold text-amber-300">
+                                1 (Warned)
+                              </span>
+                            ) : (
+                              <span className="rounded-full bg-rose-500/15 px-2 py-0.5 font-bold text-rose-300">
+                                {switches} (−{currency}
+                                {penalty.toFixed(0)})
+                              </span>
+                            )}
                           </td>
                         </tr>
                       );
                     })}
                     {teams.length === 0 && (
                       <tr>
-                        <td colSpan={5} className="py-6 text-center text-slate-500">
+                        <td colSpan={6} className="py-6 text-center text-slate-500">
                           No teams yet. Add teams in the Teams tab.
                         </td>
                       </tr>
@@ -999,7 +1145,8 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
                       <th className="py-2 pr-4">Current Balance</th>
                       <th className="py-2 pr-4">Previous</th>
                       <th className="py-2 pr-4">Latest Change</th>
-                      <th className="py-2">Total P/L</th>
+                      <th className="py-2 pr-4">Total P/L</th>
+                      <th className="py-2">Switches</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/60 font-mono">
@@ -1007,6 +1154,8 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
                       const tx = latestTxByTeam.get(t.id);
                       const latestDelta = tx ? tx.final_balance - tx.previous_balance : 0;
                       const totalPL = t.current_balance - t.starting_balance;
+                      const switches = Number(t.tab_switch_count ?? 0);
+                      const penalty = Number(t.tab_switch_penalty_total ?? 0);
                       return (
                         <tr key={t.id}>
                           <td className="py-2.5 pr-4 font-bold text-amber-400">#{idx + 1}</td>
@@ -1034,7 +1183,7 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
                             {latestDelta.toFixed(2)}
                           </td>
                           <td
-                            className={`py-2.5 font-bold ${
+                            className={`py-2.5 pr-4 font-bold ${
                               totalPL > 0
                                 ? 'text-emerald-400'
                                 : totalPL < 0
@@ -1044,6 +1193,18 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
                           >
                             {totalPL >= 0 ? '+' : ''}
                             {totalPL.toFixed(2)}
+                          </td>
+                          <td className="py-2.5 text-xs">
+                            {switches === 0 ? (
+                              <span className="text-slate-500">0</span>
+                            ) : switches === 1 ? (
+                              <span className="text-amber-300 font-bold">1 (Warn)</span>
+                            ) : (
+                              <span className="text-rose-300 font-bold">
+                                {switches} (−{currency}
+                                {penalty.toFixed(0)})
+                              </span>
+                            )}
                           </td>
                         </tr>
                       );
@@ -1118,6 +1279,36 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
                 >
                   Save Capital Settings
                 </button>
+
+                <div className="border-t border-slate-800 pt-4">
+                  <p className="mb-2 font-mono text-xs font-bold uppercase tracking-wider text-amber-300">
+                    Question Batch Switcher (Active: Batch {activeBatch})
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {(['A', 'B', 'C'] as const).map((b) => (
+                      <button
+                        key={b}
+                        disabled={busyAction !== null}
+                        onClick={() => {
+                          if (
+                            window.confirm(
+                              `Load Batch ${b} (10 companies, 45s timers, 1,000 starting capital)? This resets current game progress.`
+                            )
+                          ) {
+                            void runControl('LOAD_BATCH', undefined, { batchCode: b });
+                          }
+                        }}
+                        className={`rounded-lg border px-3 py-1.5 text-xs font-bold disabled:opacity-40 ${
+                          activeBatch === b
+                            ? 'border-sky-300 bg-sky-400 text-slate-950'
+                            : 'border-sky-400/50 bg-sky-500/15 text-sky-300 hover:bg-sky-500/25'
+                        }`}
+                      >
+                        Load Batch {b}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -1153,47 +1344,58 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
                 Registered Teams ({teams.length})
               </h3>
               <div className="space-y-2">
-                {teams.map((t) => (
-                  <div
-                    key={t.id}
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/40 px-4 py-3"
-                  >
-                    <div>
-                      <p className="font-semibold text-white">{t.team_name}</p>
-                      <p className="font-mono text-xs text-slate-400">
-                        Balance: {currency}
-                        {Number(t.current_balance).toFixed(2)} •{' '}
-                        {t.is_connected ? (
-                          <span className="text-emerald-400">Active Session</span>
-                        ) : (
-                          <span>Not Logged In</span>
-                        )}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        onClick={() => handleTeamAction(t.id, 'reset_session', t.team_name)}
-                        className="flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs font-semibold text-slate-300 hover:bg-slate-800"
-                      >
-                        <RotateCcw className="h-3.5 w-3.5" /> Reset Session
-                      </button>
-                      <button
-                        onClick={() => handleTeamAction(t.id, 'regenerate_pin', t.team_name)}
-                        className="rounded-lg border border-amber-400/40 px-2.5 py-1.5 text-xs font-semibold text-amber-300 hover:bg-amber-400/10"
-                      >
-                        New PIN
-                      </button>
-                      {session.game_status === 'setup' && (
+                {teams.map((t) => {
+                  const switches = Number(t.tab_switch_count ?? 0);
+                  const penalty = Number(t.tab_switch_penalty_total ?? 0);
+                  return (
+                    <div
+                      key={t.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/40 px-4 py-3"
+                    >
+                      <div>
+                        <p className="font-semibold text-white">{t.team_name}</p>
+                        <p className="font-mono text-xs text-slate-400">
+                          Balance: {currency}
+                          {Number(t.current_balance).toFixed(2)} •{' '}
+                          {t.is_connected ? (
+                            <span className="text-emerald-400">Active Session</span>
+                          ) : (
+                            <span>Not Logged In</span>
+                          )}
+                          {switches > 0 && (
+                            <span className={switches === 1 ? ' text-amber-300' : ' text-rose-300'}>
+                              {' '}
+                              • Switches: {switches}
+                              {penalty > 0 ? ` (−${currency}${penalty.toFixed(0)})` : ' (Warned)'}
+                            </span>
+                          )}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
                         <button
-                          onClick={() => handleDeleteTeam(t.id)}
-                          className="rounded-lg border border-rose-500/40 p-1.5 text-rose-400 hover:bg-rose-500/10"
+                          onClick={() => handleTeamAction(t.id, 'reset_session', t.team_name)}
+                          className="flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs font-semibold text-slate-300 hover:bg-slate-800"
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
+                          <RotateCcw className="h-3.5 w-3.5" /> Reset Session
                         </button>
-                      )}
+                        <button
+                          onClick={() => handleTeamAction(t.id, 'regenerate_pin', t.team_name)}
+                          className="rounded-lg border border-amber-400/40 px-2.5 py-1.5 text-xs font-semibold text-amber-300 hover:bg-amber-400/10"
+                        >
+                          New PIN
+                        </button>
+                        {session.game_status === 'setup' && (
+                          <button
+                            onClick={() => handleDeleteTeam(t.id)}
+                            className="rounded-lg border border-rose-500/40 p-1.5 text-rose-400 hover:bg-rose-500/10"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           </div>
@@ -1229,14 +1431,14 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
                     setQForm({
                       ...qForm,
                       level: lvl,
-                      timer_duration: LEVEL_DEFAULT_DURATIONS[lvl],
+                      timer_duration: FIXED_TIMER_SECONDS,
                     });
                   }}
                   className="rounded-xl border border-slate-700 bg-slate-950/70 px-3 py-2 text-sm text-white"
                 >
                   <option value="L1">L1 (45s)</option>
-                  <option value="L2">L2 (90s)</option>
-                  <option value="L3">L3 (120s)</option>
+                  <option value="L2">L2 (45s)</option>
+                  <option value="L3">L3 (45s)</option>
                 </select>
               </div>
 
@@ -1279,13 +1481,13 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
                 />
                 <input
                   required
-                  placeholder="Clue 4 (Always triggers countdown timer)"
+                  placeholder="Clue 4 (Start 45s timer here or wait for Clue 5)"
                   value={qForm.clue4}
                   onChange={(e) => setQForm({ ...qForm, clue4: e.target.value })}
                   className="w-full rounded-xl border border-slate-700 bg-slate-950/70 px-3 py-2 text-sm text-white"
                 />
                 <input
-                  placeholder="Clue 5 (Optional — released while timer keeps running)"
+                  placeholder="Clue 5 (Optional — can start 45s timer here)"
                   value={qForm.clue5}
                   onChange={(e) => setQForm({ ...qForm, clue5: e.target.value })}
                   className="w-full rounded-xl border border-slate-700/70 bg-slate-950/40 px-3 py-2 text-sm text-slate-200"
@@ -1382,7 +1584,7 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
                     checked={qForm.timer_enabled}
                     onChange={(e) => setQForm({ ...qForm, timer_enabled: e.target.checked })}
                   />
-                  Enable Timer ({qForm.timer_duration}s)
+                  Enable Timer ({FIXED_TIMER_SECONDS}s fixed)
                 </label>
               </div>
 
@@ -1396,9 +1598,14 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
             </form>
 
             <div className="market-card p-6 lg:col-span-5 space-y-3">
-              <h3 className="font-mono text-sm font-bold uppercase text-sky-400">
-                Question Bank ({questions.length})
-              </h3>
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-mono text-sm font-bold uppercase text-sky-400">
+                  Question Bank ({questions.length})
+                </h3>
+                <span className="rounded-full border border-sky-400/40 bg-sky-500/10 px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase text-sky-300">
+                  Batch {activeBatch}
+                </span>
+              </div>
               {questions.map((q) => (
                 <div
                   key={q.id}
@@ -1406,7 +1613,7 @@ export default function HostDashboardClient({ hostEmail }: { hostEmail: string }
                 >
                   <div className="flex items-center justify-between">
                     <span className="font-mono text-xs font-bold text-amber-400">
-                      Q{q.question_number} • {q.level} • {q.ticker} • {q.clues?.length ?? 0} clues
+                      Q{q.question_number} • {q.level} • {q.ticker} • {q.clues?.length ?? 0} clues • 45s
                     </span>
                     <span className="rounded-full bg-slate-800 px-2 py-0.5 font-mono text-[10px] uppercase text-slate-300">
                       {q.status}

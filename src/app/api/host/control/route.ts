@@ -3,9 +3,13 @@ import { z } from 'zod';
 import { getAuthenticatedHost } from '@/lib/auth/host';
 import { createSupabaseAdminClient } from '@/lib/supabase/admin';
 
+const FIXED_TIMER_SECONDS = 45;
+
 const controlSchema = z.object({
   sessionId: z.string().uuid(),
   questionId: z.string().uuid().optional(),
+  startTimer: z.boolean().optional(),
+  batchCode: z.enum(['A', 'B', 'C']).optional(),
   action: z.enum([
     'PUSH_QUESTION',
     'RELEASE_CLUE_2',
@@ -20,6 +24,8 @@ const controlSchema = z.object({
     'FINAL_LEADERBOARD',
     'RESET_KEEP_TEAMS',
     'RESET_CLEAR_TEAMS',
+    'TRIGGER_CRASH',
+    'LOAD_BATCH',
   ]),
 });
 
@@ -35,7 +41,81 @@ export async function POST(request: Request) {
   }
 
   const admin = createSupabaseAdminClient();
-  const { sessionId, questionId, action } = parsed.data;
+  const { sessionId, questionId, action, startTimer, batchCode } = parsed.data;
+
+  // Fast single-round-trip RPC path for pushing questions & releasing clues
+  if (
+    action === 'PUSH_QUESTION' ||
+    action === 'RELEASE_CLUE_2' ||
+    action === 'RELEASE_CLUE_3' ||
+    action === 'RELEASE_CLUE_4' ||
+    action === 'RELEASE_NEXT_CLUE'
+  ) {
+    const { data: fastRes, error: fastErr } = await admin.rpc('host_advance_step', {
+      p_session_id: sessionId,
+      p_action: action,
+      p_question_id: questionId ?? null,
+      p_start_timer: startTimer ?? true,
+      p_timer_seconds: FIXED_TIMER_SECONDS,
+    });
+
+    if (fastErr) {
+      return NextResponse.json({ error: fastErr.message }, { status: 500 });
+    }
+    if (!fastRes?.ok) {
+      return NextResponse.json(
+        { error: fastRes?.error || 'Control transition failed.' },
+        { status: Number(fastRes?.status) || 409 }
+      );
+    }
+    return NextResponse.json(fastRes, { headers: { 'Cache-Control': 'no-store' } });
+  }
+
+  if (action === 'RESET_KEEP_TEAMS' || action === 'RESET_CLEAR_TEAMS') {
+    const { data: resetResult, error: resetErr } = await admin.rpc('reset_game_session', {
+      p_session_id: sessionId,
+      p_clear_teams: action === 'RESET_CLEAR_TEAMS',
+    });
+
+    if (resetErr || !resetResult?.ok) {
+      return NextResponse.json(
+        { error: resetErr?.message || 'Failed to reset game session.' },
+        { status: 500 }
+      );
+    }
+    return NextResponse.json({ ok: true, result: resetResult });
+  }
+
+  if (action === 'TRIGGER_CRASH') {
+    const { data: crashRes, error: crashErr } = await admin.rpc('trigger_market_crash', {
+      p_session_id: sessionId,
+      p_percent: 10,
+    });
+    if (crashErr || !crashRes?.ok) {
+      return NextResponse.json(
+        { error: crashErr?.message || crashRes?.error || 'Crash trigger failed.' },
+        { status: crashRes?.error?.includes('already') ? 409 : 500 }
+      );
+    }
+    return NextResponse.json(crashRes);
+  }
+
+  if (action === 'LOAD_BATCH') {
+    if (!batchCode) {
+      return NextResponse.json({ error: 'batchCode (A, B, or C) is required.' }, { status: 400 });
+    }
+    const { data: batchRes, error: batchErr } = await admin.rpc('load_question_batch', {
+      p_session_id: sessionId,
+      p_batch_code: batchCode,
+    });
+    if (batchErr || !batchRes?.ok) {
+      return NextResponse.json(
+        { error: batchErr?.message || batchRes?.error || 'Failed to load batch.' },
+        { status: 500 }
+      );
+    }
+    return NextResponse.json(batchRes);
+  }
 
   const { data: gs } = await admin
     .from('game_state')
@@ -47,27 +127,6 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: 'Game state not found.' }, { status: 404 });
   }
 
-  // Handle full session resets before timer reconciliation so any phase resets cleanly
-  if (action === 'RESET_KEEP_TEAMS' || action === 'RESET_CLEAR_TEAMS') {
-    const { data: resetResult, error: resetErr } = await admin.rpc(
-      'reset_game_session',
-      {
-        p_session_id: sessionId,
-        p_clear_teams: action === 'RESET_CLEAR_TEAMS',
-      }
-    );
-
-    if (resetErr || !resetResult?.ok) {
-      return NextResponse.json(
-        { error: resetErr?.message || 'Failed to reset game session.' },
-        { status: 500 }
-      );
-    }
-
-    return NextResponse.json({ ok: true, result: resetResult });
-  }
-
-  // Reconcile expired timer before validating control transitions
   if (
     gs.current_phase === 'clue4_released' &&
     gs.timer_enabled &&
@@ -81,228 +140,10 @@ export async function POST(request: Request) {
       .select('*')
       .eq('session_id', sessionId)
       .single();
-    if (refreshed) {
-      Object.assign(gs, refreshed);
-    }
+    if (refreshed) Object.assign(gs, refreshed);
   }
 
   const now = new Date();
-
-  if (action === 'PUSH_QUESTION') {
-    if (!questionId) {
-      return NextResponse.json({ error: 'questionId is required.' }, { status: 400 });
-    }
-    if (gs.current_question_id && !['lobby', 'revealed'].includes(gs.current_phase)) {
-      return NextResponse.json(
-        { error: 'Resolve the current question before pushing a new one.' },
-        { status: 409 }
-      );
-    }
-
-    const { data: q } = await admin
-      .from('questions')
-      .select('*')
-      .eq('id', questionId)
-      .single();
-
-    if (!q || q.status !== 'draft') {
-      return NextResponse.json({ error: 'Only draft questions can be pushed.' }, { status: 409 });
-    }
-
-    // Release Clue 1 ONLY; do NOT start timer
-    await admin
-      .from('clues')
-      .update({ is_released: true, released_at: now.toISOString() })
-      .eq('question_id', q.id)
-      .eq('clue_number', 1);
-
-    await admin.from('questions').update({ status: 'pushed' }).eq('id', q.id);
-
-    await admin
-      .from('game_sessions')
-      .update({ game_status: 'live', current_question_id: q.id })
-      .eq('id', sessionId);
-
-    await admin
-      .from('game_state')
-      .update({
-        current_question_id: q.id,
-        current_phase: 'pushed',
-        timer_start_at: null,
-        timer_deadline: null,
-        remaining_seconds: q.timer_duration,
-        timer_enabled: q.timer_enabled,
-        is_paused: false,
-        locked_submissions_count: 0,
-        updated_at: now.toISOString(),
-      })
-      .eq('session_id', sessionId);
-
-    return NextResponse.json({ ok: true });
-  }
-
-  if (action === 'RELEASE_CLUE_2') {
-    if (gs.current_phase !== 'pushed' || !gs.current_question_id) {
-      return NextResponse.json(
-        { error: 'Clue 2 can only be released after the question is pushed.' },
-        { status: 409 }
-      );
-    }
-
-    await admin
-      .from('clues')
-      .update({ is_released: true, released_at: now.toISOString() })
-      .eq('question_id', gs.current_question_id)
-      .eq('clue_number', 2);
-
-    await admin
-      .from('questions')
-      .update({ status: 'clue2_released' })
-      .eq('id', gs.current_question_id);
-
-    await admin
-      .from('game_state')
-      .update({
-        current_phase: 'clue2_released',
-        updated_at: now.toISOString(),
-      })
-      .eq('session_id', sessionId);
-
-    return NextResponse.json({ ok: true });
-  }
-
-  if (action === 'RELEASE_CLUE_3') {
-    if (gs.current_phase !== 'clue2_released' || !gs.current_question_id) {
-      return NextResponse.json(
-        { error: 'Clue 3 can only be released after Clue 2.' },
-        { status: 409 }
-      );
-    }
-
-    // Release Clue 3 ONLY; timer does NOT start yet
-    await admin
-      .from('clues')
-      .update({ is_released: true, released_at: now.toISOString() })
-      .eq('question_id', gs.current_question_id)
-      .eq('clue_number', 3);
-
-    await admin
-      .from('questions')
-      .update({ status: 'clue3_released' })
-      .eq('id', gs.current_question_id);
-
-    await admin
-      .from('game_state')
-      .update({
-        current_phase: 'clue3_released',
-        updated_at: now.toISOString(),
-      })
-      .eq('session_id', sessionId);
-
-    return NextResponse.json({ ok: true });
-  }
-
-  if (action === 'RELEASE_CLUE_4') {
-    if (gs.current_phase !== 'clue3_released' || !gs.current_question_id) {
-      return NextResponse.json(
-        { error: 'Clue 4 can only be released after Clue 3.' },
-        { status: 409 }
-      );
-    }
-
-    const { data: clue4 } = await admin
-      .from('clues')
-      .select('id')
-      .eq('question_id', gs.current_question_id)
-      .eq('clue_number', 4)
-      .maybeSingle();
-
-    if (!clue4) {
-      return NextResponse.json(
-        { error: 'Clue 4 is missing for this question. Add at least 4 clues first.' },
-        { status: 409 }
-      );
-    }
-
-    const { data: q } = await admin
-      .from('questions')
-      .select('timer_enabled, timer_duration')
-      .eq('id', gs.current_question_id)
-      .single();
-
-    if (!q) return NextResponse.json({ error: 'Question not found.' }, { status: 404 });
-
-    // Release Clue 4 ONLY (extra clues 5+ are released separately while timer runs)
-    await admin
-      .from('clues')
-      .update({ is_released: true, released_at: now.toISOString() })
-      .eq('question_id', gs.current_question_id)
-      .eq('clue_number', 4);
-
-    await admin
-      .from('questions')
-      .update({ status: 'clue4_released' })
-      .eq('id', gs.current_question_id);
-
-    // Timer starts automatically at Clue 4 regardless of whether Clue 5+ exists
-    const deadline = q.timer_enabled
-      ? new Date(now.getTime() + q.timer_duration * 1000).toISOString()
-      : null;
-
-    await admin
-      .from('game_state')
-      .update({
-        current_phase: 'clue4_released',
-        timer_start_at: q.timer_enabled ? now.toISOString() : null,
-        timer_deadline: deadline,
-        remaining_seconds: q.timer_enabled ? q.timer_duration : null,
-        timer_enabled: q.timer_enabled,
-        is_paused: false,
-        updated_at: now.toISOString(),
-      })
-      .eq('session_id', sessionId);
-
-    return NextResponse.json({ ok: true });
-  }
-
-  if (action === 'RELEASE_NEXT_CLUE') {
-    if (gs.current_phase !== 'clue4_released' || !gs.current_question_id) {
-      return NextResponse.json(
-        { error: 'Extra clues (5+) can only be released after Clue 4.' },
-        { status: 409 }
-      );
-    }
-
-    const { data: nextClue } = await admin
-      .from('clues')
-      .select('id, clue_number')
-      .eq('question_id', gs.current_question_id)
-      .gte('clue_number', 5)
-      .eq('is_released', false)
-      .order('clue_number', { ascending: true })
-      .limit(1)
-      .maybeSingle();
-
-    if (!nextClue) {
-      return NextResponse.json(
-        { error: 'All clues for this question have already been released.' },
-        { status: 409 }
-      );
-    }
-
-    await admin
-      .from('clues')
-      .update({ is_released: true, released_at: now.toISOString() })
-      .eq('id', nextClue.id);
-
-    // Touch updated_at only — timer_deadline, remaining_seconds, and is_paused stay untouched
-    await admin
-      .from('game_state')
-      .update({ updated_at: now.toISOString() })
-      .eq('session_id', sessionId);
-
-    return NextResponse.json({ ok: true, releasedClueNumber: nextClue.clue_number });
-  }
 
   if (action === 'PAUSE_TIMER') {
     if (
@@ -360,21 +201,19 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'No active open question to end.' }, { status: 409 });
     }
 
-    await admin
-      .from('questions')
-      .update({ status: 'closed' })
-      .eq('id', gs.current_question_id);
-
-    await admin
-      .from('game_state')
-      .update({
-        current_phase: 'closed',
-        is_paused: false,
-        timer_deadline: null,
-        remaining_seconds: 0,
-        updated_at: now.toISOString(),
-      })
-      .eq('session_id', sessionId);
+    await Promise.all([
+      admin.from('questions').update({ status: 'closed' }).eq('id', gs.current_question_id),
+      admin
+        .from('game_state')
+        .update({
+          current_phase: 'closed',
+          is_paused: false,
+          timer_deadline: null,
+          remaining_seconds: 0,
+          updated_at: now.toISOString(),
+        })
+        .eq('session_id', sessionId),
+    ]);
 
     return NextResponse.json({ ok: true });
   }
@@ -387,10 +226,9 @@ export async function POST(request: Request) {
       );
     }
 
-    const { data: rpcResult, error: rpcErr } = await admin.rpc(
-      'reveal_and_score_question',
-      { p_question_id: gs.current_question_id }
-    );
+    const { data: rpcResult, error: rpcErr } = await admin.rpc('reveal_and_score_question', {
+      p_question_id: gs.current_question_id,
+    });
 
     if (rpcErr) {
       return NextResponse.json({ error: rpcErr.message }, { status: 500 });
@@ -423,7 +261,7 @@ export async function POST(request: Request) {
         current_phase: 'lobby',
         timer_start_at: null,
         timer_deadline: null,
-        remaining_seconds: null,
+        remaining_seconds: FIXED_TIMER_SECONDS,
         is_paused: false,
         locked_submissions_count: 0,
         updated_at: now.toISOString(),
@@ -434,20 +272,18 @@ export async function POST(request: Request) {
   }
 
   if (action === 'FINAL_LEADERBOARD') {
-    await admin
-      .from('game_sessions')
-      .update({ game_status: 'final_leaderboard' })
-      .eq('id', sessionId);
-
-    await admin
-      .from('game_state')
-      .update({
-        current_phase: 'final_leaderboard',
-        is_paused: false,
-        timer_deadline: null,
-        updated_at: now.toISOString(),
-      })
-      .eq('session_id', sessionId);
+    await Promise.all([
+      admin.from('game_sessions').update({ game_status: 'final_leaderboard' }).eq('id', sessionId),
+      admin
+        .from('game_state')
+        .update({
+          current_phase: 'final_leaderboard',
+          is_paused: false,
+          timer_deadline: null,
+          updated_at: now.toISOString(),
+        })
+        .eq('session_id', sessionId),
+    ]);
 
     return NextResponse.json({ ok: true });
   }
